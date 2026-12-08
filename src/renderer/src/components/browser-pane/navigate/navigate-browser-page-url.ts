@@ -1,15 +1,21 @@
-import { detectLanguage } from '@/lib/language-detect'
-import { getConnectionId } from '@/lib/connection-context'
-import { isPathInsideWorktree, toWorktreeRelativePath } from '@/lib/terminal-links'
-import { useAppStore } from '@/store'
-import type { RuntimeFileOperationArgs } from '@/runtime/runtime-file-client'
+import { issueBrowserGuestNavigation } from '../host-guest/metadata/browser-guest-metadata-cache'
+import { queueKagiPrivateInitialNavigation } from '@/lib/kagi-private-initial-navigation'
+import { detectLanguage } from '../../../../../shared/editor-language/editor-language-detect'
+import { getConnectionId } from '@/lib/workspace/ownership/connection-context'
+import {
+  isPathInsideWorktree,
+  toWorktreeRelativePath
+} from '../../../../../shared/terminal/links/terminal-links'
+import { useAppStore } from '@/store/index'
+import type { RuntimeFileOperationArgs } from '@/runtime/files/runtime-file-client-types'
 import {
   normalizeBrowserNavigationUrl,
   redactKagiSessionToken
-} from '../../../../../shared/browser-url'
-import type { BrowserLoadError } from '../../../../../shared/browser-workspace-types'
-import { ORCA_BROWSER_BLANK_URL } from '../../../../../shared/constants'
-import { BROWSER_GUEST_RECOVERY_ERROR_CODE } from '../host-guest/browser-page-guest-recovery'
+} from '../../../../../shared/browser/navigation/browser-url'
+import type { BrowserLoadError } from '../../../../../shared/browser/workspaces/browser-workspace-types'
+import '../../../../../shared/orca-profiles/constants'
+import { ORCA_BROWSER_BLANK_URL } from '../../../../../shared/browser/browser-blank-page'
+import { BROWSER_GUEST_RECOVERY_ERROR_CODE } from '../host-guest/recovery/browser-page-guest-recovery'
 import {
   getBrowserDisplayTitle,
   getNotebookPathFromBrowserUrl,
@@ -21,7 +27,8 @@ import type {
   BrowserTabPageState
 } from '../describe-page/browser-page-types'
 import type { MutableRefObject } from 'react'
-import { statUserOpenedPath } from '@/lib/user-opened-local-path'
+import { statUserOpenedPath } from '@/lib/files/access/user-opened-local-path'
+import { requireRuntimeTargetForFileOwner } from '@/lib/files/access/file-owner-runtime-target'
 
 export type NavigateBrowserPageToUrlArgs = {
   url: string
@@ -29,7 +36,6 @@ export type NavigateBrowserPageToUrlArgs = {
   worktreeId: string
   activeLoadFailureRef: MutableRefObject<BrowserLoadError | null>
   lastKnownWebviewUrlRef: MutableRefObject<string | null>
-  trackNextLoadingEventRef: MutableRefObject<boolean>
   recoveryNavigationValidationRef: MutableRefObject<BrowserPageRecoveryNavigationValidation | null>
   webviewRef: MutableRefObject<Electron.WebviewTag | null>
   onSetUrlRef: MutableRefObject<BrowserPageUrlSetter>
@@ -45,7 +51,6 @@ export function navigateBrowserPageToUrl({
   worktreeId,
   activeLoadFailureRef,
   lastKnownWebviewUrlRef,
-  trackNextLoadingEventRef,
   recoveryNavigationValidationRef,
   webviewRef,
   onSetUrlRef,
@@ -75,12 +80,17 @@ export function navigateBrowserPageToUrl({
     if (!webview) {
       return
     }
-    trackNextLoadingEventRef.current = targetUrl !== ORCA_BROWSER_BLANK_URL
     lastKnownWebviewUrlRef.current = normalizedBrowserModelUrl
     recoveryNavigationValidationRef.current = recoveryLoadError
       ? { committed: false, started: false, targetUrl: normalizedBrowserModelUrl }
       : null
-    webview.src = targetUrl
+    if (webview.dataset.orcaAttachWaiting) {
+      queueKagiPrivateInitialNavigation(browserTabId, targetUrl)
+      webview.dataset.orcaAttachRequestedUrl = normalizedBrowserModelUrl
+    }
+    issueBrowserGuestNavigation(webview, () => {
+      webview.src = targetUrl
+    })
     if (targetUrl !== ORCA_BROWSER_BLANK_URL) {
       focusWebviewNow()
     }
@@ -97,9 +107,10 @@ export function navigateBrowserPageToUrl({
       }
 
       try {
-        const activeWorktree = store.allWorktrees().find((w) => w.id === worktreeId)
+        // Why getKnownWorktreeById: folder and floating workspaces are absent from allWorktrees().
+        const activeWorktree = store.getKnownWorktreeById(worktreeId)
         const fileContext: RuntimeFileOperationArgs = {
-          settings: store.settings,
+          target: requireRuntimeTargetForFileOwner(store, worktreeId, undefined),
           worktreeId,
           worktreePath: activeWorktree?.path,
           connectionId: undefined

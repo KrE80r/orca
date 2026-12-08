@@ -1,7 +1,22 @@
 import { BrowserWindow, ipcMain, webContents, type WebContents } from 'electron'
-import type { Store } from '../persistence'
-import type { PersistedUIState } from '../../shared/persisted-ui-state-types'
-import { isFeatureInteractionId } from '../../shared/feature-interactions'
+import type { Store } from '../persistence/loading-store/store'
+import type { PersistedUIState } from '../../shared/orca-profiles/persisted-ui-state-types'
+import { isFeatureInteractionId } from '../../shared/feature-education/interactions/feature-interactions'
+import { isWslMoveWindowWriteHeld } from '../persistence/moving-wsl-projects/quiescence/wsl-move-window-write-hold'
+import {
+  isTrustedMainRendererSender,
+  type MainRendererSender
+} from './renderer-requests/main-renderer-sender-trust'
+import { registerLazyIpcHandleGroup } from './lazy-ipc-handle-group'
+import { activityMarkRegistryFor } from '../runtime/client/activity-marks/activity-mark-registry'
+import type { ActivityMarkPatch } from '../../shared/agent-status/activity-marks/activity-mark-patch'
+
+const UI_JIRA_FILTER_IPC_CHANNELS = [
+  'ui:getJiraQuickFilters',
+  'ui:setJiraQuickFilters',
+  'ui:getJiraSavedFilters',
+  'ui:mutateJiraSavedFilters'
+] as const
 
 let trustedUIRendererWebContentsId: number | null = null
 
@@ -27,7 +42,7 @@ export function sendToTrustedUIRenderer(
 export function getTrustedUIRendererWebContents(
   excludedWebContentsId?: number
 ): WebContents | null {
-  // Why: exact targeting avoids waking retained browser/utility windows that cannot consume app UI events.
+  // Target only trusted app UI; retained browser/utility windows cannot consume these events.
   const rendererId = trustedUIRendererWebContentsId
   if (rendererId == null || rendererId === excludedWebContentsId) {
     return null
@@ -48,23 +63,30 @@ export function registerUIHandlers(
   store: Store,
   options: { isDashboardPopoutRenderer?: (sender: WebContents) => boolean } = {}
 ): void {
-  // Why: UI view-state is shared between the desktop renderer and mobile (ui.set
-  // RPC). Broadcast every change so the desktop re-hydrates when mobile (or
-  // another window) updates it — bi-directional sync, mirroring settings:changed.
-  store.onUIChanged((ui) => {
-    for (const window of BrowserWindow.getAllWindows()) {
-      if (!window.isDestroyed()) {
-        window.webContents.send('ui:stateChanged', ui)
-      }
-    }
-  })
+  store.onUIChanged((ui) => sendToTrustedUIRenderer('ui:stateChanged', ui))
 
+  registerLazyIpcHandleGroup(UI_JIRA_FILTER_IPC_CHANNELS, async (ipc) => {
+    const { registerUiJiraFilterHandlers } = await import('./ui-jira-filters-ipc')
+    registerUiJiraFilterHandlers(store, ipc)
+  })
   ipcMain.handle('ui:get', () => {
     return store.getUI()
   })
 
   ipcMain.handle('ui:set', (_event, args: Partial<PersistedUIState>) => {
-    store.updateUI(args)
+    // A window a WSL move rewrote under is stale until main reloads it.
+    if (!isWslMoveWindowWriteHeld()) {
+      store.updateUI(args)
+    }
+  })
+
+  // The window's Activity marks go per key, so a paired device's change to another key is never overwritten.
+  ipcMain.handle('ui:patchActivityMarks', (_event, patch: ActivityMarkPatch, live?: unknown) => {
+    if (!isWslMoveWindowWriteHeld()) {
+      const liveKeys =
+        Array.isArray(live) && live.every((key) => typeof key === 'string') ? live : undefined
+      activityMarkRegistryFor(store).apply(patch, liveKeys)
+    }
   })
 
   ipcMain.handle('ui:recordFeatureInteraction', (_event, id: unknown) => {
@@ -79,8 +101,7 @@ export function registerUIHandlers(
     if (!isTrustedUIRenderer(event.sender)) {
       return
     }
-    // Why: coordinated renderer paste falls back here only after no Orca owner
-    // claims the app-menu action; paste back into the requesting window only.
+    // Unclaimed app-menu paste falls back only to the requesting window.
     const webContents = BrowserWindow.fromWebContents(event.sender)?.webContents
     if (options?.mode === 'paste-and-match-style') {
       webContents?.pasteAndMatchStyle()
@@ -106,24 +127,17 @@ export function registerUIHandlers(
   })
 }
 
-export function isTrustedUIRenderer(sender: WebContents): boolean {
-  if (sender.isDestroyed() || sender.getType() !== 'window') {
-    return false
-  }
-  if (trustedUIRendererWebContentsId != null) {
-    return sender.id === trustedUIRendererWebContentsId
-  }
+export function isTrustedUIRenderer(sender: MainRendererSender): boolean {
+  return isTrustedMainRendererSender(sender, trustedUIRendererWebContentsId)
+}
 
-  const senderUrl = sender.getURL()
-  if (process.env.ELECTRON_RENDERER_URL) {
-    try {
-      return new URL(senderUrl).origin === new URL(process.env.ELECTRON_RENDERER_URL).origin
-    } catch {
-      return false
-    }
-  }
-
-  // Why: packaged fallback must be tied to the created main window id, not any
-  // file:// document that can obtain this IPC channel.
-  return false
+export function isTrustedUIRendererMainFrame(event: {
+  sender: MainRendererSender & { mainFrame: unknown }
+  senderFrame: unknown
+}): boolean {
+  return (
+    isTrustedUIRenderer(event.sender) &&
+    event.senderFrame != null &&
+    event.senderFrame === event.sender.mainFrame
+  )
 }

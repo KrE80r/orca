@@ -1,13 +1,14 @@
-import { isTailscaleEndpoint } from '../../../src/shared/remote-runtime-tailscale-hint'
+import { isTailscaleEndpoint } from '../../../src/shared/remote-runtime/remote-runtime-tailscale-hint'
+import { isUndialableLinkLocal } from '../transport/connection/connection-health'
 import {
   relayHostReachabilityForCloseCode,
   type RelayHostReachabilityFromCloseCode
-} from '../transport/relay-host-reachability'
+} from '../transport/relay/relay-host-reachability'
 import type {
   ConnectionLogEntry,
-  ConnectionState,
   MobileConnectionDiagnosticPath
-} from '../transport/types'
+} from './connection/connection-log-types'
+import type { ConnectionState } from '../transport/connection/connection-state'
 
 export type ConnectionDiagnosis = {
   likelyCause: string
@@ -38,9 +39,7 @@ export function diagnoseConnection(args: DiagnoseConnectionArgs): ConnectionDiag
   if (!selected?.staleSince) {
     return diagnosis
   }
-  // Evidence from before the last resume or network change is still the best
-  // account of a host that has not answered since; it is just not a current,
-  // sendable incident.
+  // Pre-resume/network-change evidence can explain an unanswered host, but cannot be submitted as a current incident.
   const boundary =
     selected.staleSince === 'network-changed' ? 'the last network change' : 'the app last resumed'
   return {
@@ -58,7 +57,7 @@ function diagnoseFailure(
   if (/relay director resolve failed \(401\)/i.test(evidence)) {
     return {
       likelyCause: 'Relay rejected the saved resume credential.',
-      nextStep: 'Try a direct connection; if Relay keeps returning 401, pair this device again.',
+      nextStep: refusedCredentialNextStep(args.endpoint),
       reportability: 'none'
     }
   }
@@ -73,9 +72,17 @@ function diagnoseFailure(
   }
 
   // After the director branches: a director error also arrives as a relay dial failure.
-  const relayDial = relayDialFailure(failure)
+  const relayDial = relayDialFailure(failure, args.endpoint)
   if (relayDial) {
     return relayDial
+  }
+
+  if (failure?.code === 'suspended-dial') {
+    return {
+      likelyCause: 'Connection deadline delivery was delayed; the app may have been suspended.',
+      nextStep: 'Orca is re-dialing to check the connection. Keep the app open while it retries.',
+      reportability: 'none'
+    }
   }
 
   if (/liveness-timeout|liveness timeout|connection health check failed/i.test(evidence)) {
@@ -158,8 +165,7 @@ export function getReportableConnectionIncidentId(args: DiagnoseConnectionArgs):
     : null
 }
 
-// Reads to the relay close code behind a failed dial. Longer than the host
-// row's copy on purpose: this is the line the user pastes into a bug report.
+// Include the relay close code in the longer copy users paste into bug reports.
 const RELAY_DIAL_ADVICE: Record<
   RelayHostReachabilityFromCloseCode,
   { likelyCause: (code: number) => string; nextStep: string }
@@ -171,23 +177,23 @@ const RELAY_DIAL_ADVICE: Record<
   },
   'credential-refused': {
     likelyCause: (code) => `Relay refused this device’s relay credential (close code ${code}).`,
-    nextStep: 'Re-pair this phone with the desktop.'
+    nextStep: "Connect once on the desktop's network to refresh Relay access, or re-pair."
   },
   unreachable: {
     likelyCause: (code) => `The phone could not reach the Relay cell (transport close ${code}).`,
     nextStep: 'Check this phone’s network connection; Relay recovery retries automatically.'
   },
   connecting: {
-    likelyCause: (code) =>
-      `Relay closed the dial with code ${code}; recovery re-resolves and retries.`,
+    likelyCause: (code) => `Relay closed the dial with code ${code}; recovery will retry.`,
     nextStep: 'Keep Orca open while Relay recovery retries.'
   }
 }
 
-// The cell's close code names the desktop's state; a direct timeout in the same
-// window only says the phone is off the LAN, so the relay verdict wins. Never
-// reportable: every cause here is the desktop's or the phone's, not Relay's.
-function relayDialFailure(failure: ConnectionLogEntry | undefined): ConnectionDiagnosis | null {
+// The relay code names desktop state; a direct timeout may only mean the phone is off LAN. Neither cause is reportable as a relay fault.
+function relayDialFailure(
+  failure: ConnectionLogEntry | undefined,
+  endpoint: string
+): ConnectionDiagnosis | null {
   if (failure?.code !== 'relay-dial-failed') {
     return null
   }
@@ -199,14 +205,24 @@ function relayDialFailure(failure: ConnectionLogEntry | undefined): ConnectionDi
       reportability: 'none'
     }
   }
-  const advice = RELAY_DIAL_ADVICE[relayHostReachabilityForCloseCode(code)]
-  return { likelyCause: advice.likelyCause(code), nextStep: advice.nextStep, reportability: 'none' }
+  const reachability = relayHostReachabilityForCloseCode(
+    code,
+    failure.relayCredentialRejected === true
+  )
+  const advice = RELAY_DIAL_ADVICE[reachability]
+  const nextStep =
+    reachability === 'credential-refused' ? refusedCredentialNextStep(endpoint) : advice.nextStep
+  return { likelyCause: advice.likelyCause(code), nextStep, reportability: 'none' }
 }
 
-// Newest failure since the last resume/network change; failing that, the newest
-// since the last connection or session start, flagged stale. The window used to
-// stop at every resume, and iOS resumes the app often enough that a host that
-// never answers left the window empty and the report cause-less.
+// A link-local host is never dialed directly, so only re-pairing can refresh its Relay access.
+function refusedCredentialNextStep(endpoint: string): string {
+  return isUndialableLinkLocal(endpoint)
+    ? 'Re-pair this phone.'
+    : RELAY_DIAL_ADVICE['credential-refused'].nextStep
+}
+
+// Prefer current-window failures, then mark older evidence stale; frequent iOS resumes must not erase the only known cause.
 function selectDiagnosticFailure(
   entries: readonly ConnectionLogEntry[]
 ): { entry: ConnectionLogEntry; staleSince: ResumeBoundary | null } | undefined {
@@ -224,10 +240,7 @@ function selectDiagnosticFailure(
     : undefined
 }
 
-// Relay-path evidence outranks a newer direct failure: off the LAN every direct
-// dial times out, which says nothing, while the relay names the desktop's state.
-// Among relay failures the newest wins, so a fresh session close or director
-// error is never hidden behind an older verdict.
+// Relay evidence names desktop state and outranks off-LAN direct timeouts; among relay failures, prefer the newest.
 function newestFailure(entries: readonly ConnectionLogEntry[]): ConnectionLogEntry | undefined {
   const newestFirst = entries.toReversed().filter(isDiagnosticFailure)
   return newestFirst.find((entry) => entry.path === 'relay') ?? newestFirst[0]
@@ -257,7 +270,10 @@ function diagnosticEvidence(entry: ConnectionLogEntry): string {
 }
 
 function isDiagnosticFailure(entry: ConnectionLogEntry): boolean {
-  return /relay director resolve failed \((?:401|503)\)|liveness-timeout|liveness timeout|connection health check failed|relay-dial-failed|relay dial failed|relay-session-failed|active relay session failed|authentication-rejected|unauthorized|pairing may be revoked|connect-timeout|websocket connect timeout|handshake-timeout|handshake timeout/i.test(
+  if (entry.code === 'native-render-failed') {
+    return false
+  }
+  return /suspended-dial|relay director resolve failed \((?:401|503)\)|liveness-timeout|liveness timeout|connection health check failed|relay-dial-failed|relay dial failed|relay-session-failed|active relay session failed|authentication-rejected|unauthorized|pairing may be revoked|connect-timeout|websocket connect timeout|handshake-timeout|handshake timeout/i.test(
     diagnosticEvidence(entry)
   )
 }

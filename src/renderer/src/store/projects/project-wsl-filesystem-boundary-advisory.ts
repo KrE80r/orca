@@ -1,10 +1,13 @@
 import { toast } from 'sonner'
-import type { GlobalSettings } from '../../../../shared/global-settings-types'
-import type { Project } from '../../../../shared/project-types'
-import type { Repo } from '../../../../shared/repo-types'
-import { getRepoExecutionHostId, LOCAL_EXECUTION_HOST_ID } from '../../../../shared/execution-host'
-import { getWslFilesystemBoundaryDistro } from '../../../../shared/wsl-paths'
-import { resolveProjectExecutionRuntime } from '../../../../shared/project-execution-runtime'
+import type { GlobalSettings } from '../../../../shared/settings/global-settings-types'
+import type { Project } from '../../../../shared/project/project-types'
+import type { Repo } from '../../../../shared/repository/repo-types'
+import {
+  getRepoExecutionHostId,
+  LOCAL_EXECUTION_HOST_ID
+} from '../../../../shared/execution-host/execution-host'
+import { getWslFilesystemBoundaryDistro } from '../../../../shared/file-access/wsl-paths'
+import { resolveProjectExecutionRuntime } from '../../../../shared/execution-host/project-execution-runtime'
 import { translate } from '@/i18n/i18n'
 
 type BoundaryAdvisorySettings = Pick<GlobalSettings, 'localWindowsRuntimeDefault'>
@@ -17,36 +20,33 @@ function getProjectWslRuntimeDistro(
 ): string | null {
   const project = projects.find((candidate) => candidate.sourceRepoIds.includes(repo.id))
   const resolution = resolveProjectExecutionRuntime({
-    // Why win32 unconditionally: a non-Windows host cannot produce a drive or WSL UNC repo path, so
-    // the boundary check below rejects it regardless of what platform we claim here.
+    // Non-Windows hosts cannot produce drive/WSL UNC repo paths; boundary detection rejects them even with win32 here.
     appPlatform: 'win32',
     projectId: project?.id ?? repo.id,
     projectRuntimePreference: project?.localWindowsRuntimePreference,
     globalWindowsRuntimeDefault: settings.localWindowsRuntimeDefault
   })
-  // Why not warn on repair-required: the runtime is unusable, and a perf advisory on top of the
-  // repair prompt is noise.
-  return resolution.status === 'resolved' && resolution.runtime.kind === 'wsl'
+  // Unusable runtimes already need repair; avoid stacking a performance advisory on that prompt.
+  // A project pinned to Git for Windows keeps only its terminals and agents in WSL.
+  return resolution.status === 'resolved' &&
+    resolution.runtime.kind === 'wsl' &&
+    resolution.runtime.git !== 'windows-host'
     ? resolution.runtime.distro
     : null
 }
 
-/**
- * Advises that a just-added project's working tree sits on the Windows drive while its git runs in
- * WSL, so every command pays the 9p/drvfs crossing.
- *
- * Worktree placement already moves NEW workspaces inside the distro, but the project's own tree
- * stays where the user put it and that cost is otherwise invisible — the project simply feels slow.
- */
-export function warnIfProjectCrossesWslFilesystemBoundary(
+/** Warn when project tree stays on Windows drive while git runs in WSL, paying 9p/drvfs per command. Worktree placement fixes new workspaces, not the original tree. */
+export async function warnIfProjectCrossesWslFilesystemBoundary(
   repo: Repo,
-  projects: readonly Project[],
+  readProjects: () => Promise<readonly Project[]>,
   settings: BoundaryAdvisorySettings | null
-): void {
+): Promise<void> {
   try {
     if (!settings || getRepoExecutionHostId(repo) !== LOCAL_EXECUTION_HOST_ID) {
       return
     }
+    // Main's catalog, not the renderer's copy: adding the repo may have just pinned its Git.
+    const projects = await readProjects()
     const distro = getWslFilesystemBoundaryDistro({
       projectPath: repo.path,
       wslRuntimeDistro: getProjectWslRuntimeDistro(repo, projects, settings)

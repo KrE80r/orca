@@ -3,19 +3,22 @@ import {
   AiVaultSearchResponseSchema,
   AiVaultSearchStatusRequestSchema,
   AiVaultSearchStatusSchema
-} from '../../shared/ai-vault-search-contract'
-import { unavailableSessionSearchStatus } from '../../shared/ai-vault-search-client'
-import { sessionSearchScopeCatalog } from './session-search-scope-catalog'
-import { resolveSessionSearchScope } from './session-search-scope-resolution'
-import type { AiVaultSearchResponse, AiVaultSearchStatus } from '../../shared/ai-vault-search-types'
+} from '../../shared/ai-vault/search/ai-vault-search-contract'
+import { unavailableSessionSearchStatus } from '../../shared/ai-vault/search/ai-vault-search-client'
+import { sessionSearchScopeCatalog } from './scope/session-search-scope-catalog'
+import { resolveSessionSearchScope } from './scope/session-search-scope-resolution'
+import type {
+  AiVaultSearchResponse,
+  AiVaultSearchStatus
+} from '../../shared/ai-vault/search/ai-vault-search-types'
 import {
   redactForTransport,
   redactStatusForTransport,
   type SessionSearchTransport
-} from '../../shared/ai-vault-search-transport'
+} from '../../shared/ai-vault/search/ai-vault-search-transport'
 import type { SessionSearchService } from './session-search-service'
-import { AI_VAULT_AGENTS } from '../../shared/ai-vault-types'
-import { compatibleSearchAgents } from '../../shared/ai-vault-search-agent-compatibility'
+import { AI_VAULT_AGENTS } from '../../shared/ai-vault/contracts/ai-vault-types'
+import { compatibleSearchAgents } from '../../shared/ai-vault/search/ai-vault-search-agent-compatibility'
 
 let service: SessionSearchService | null = null
 
@@ -26,16 +29,15 @@ export function setSessionSearchService(next: SessionSearchService | null): void
 export async function searchSessionService(
   raw: unknown,
   transport: SessionSearchTransport,
-  freshnessTimeoutMs = 5_000
+  freshnessTimeoutMs = 5_000,
+  options?: { redact?: boolean }
 ): Promise<AiVaultSearchResponse> {
   const parsed = AiVaultSearchRequestSchema.parse(raw)
   const current = service
   if (!current) {
     return { kind: 'unavailable', reason: 'no-service' }
   }
-  // The choke point every entry point funnels through, so every host kind
-  // resolves alike; the verdict goes to the service, which answers off and
-  // not-ready first.
+  // Let the service answer disabled/not-ready before scope errors.
   const { within, supportedAgents, supportsQoderHistory, supportsJcodeHistory, ...request } = parsed
   // Older clients reject the whole page when a hit has an unknown agent tag.
   const requestedAgents = request.filters?.agents
@@ -79,13 +81,14 @@ export async function searchSessionService(
   if (result.kind !== 'results') {
     return result
   }
+  const shouldRedact = options?.redact !== false
   const { debug, ...fields } = result
   return {
     ...fields,
     ...(compatibleAgents.length === 0 ? { page: { cursor: null, hasMore: false } } : {}),
     hits: result.hits
       .filter((hit) => compatibleAgents.includes(hit.agent))
-      .map((hit) => redactForTransport(hit, transport)),
+      .map((hit) => (shouldRedact ? redactForTransport(hit, transport) : hit)),
     truncated: { ...result.truncated, freshness: result.truncated.freshness || freshness },
     ...(request.debug && debug ? { debug } : {})
   }
