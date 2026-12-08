@@ -6,7 +6,6 @@ import {
   type MessageBoxReturnValue,
   type WebContents
 } from 'electron'
-import { registerTrayWithSniWatcher } from '../../tray/tray-sni-registration'
 import { isNativeBrowserPopupWindow } from '../../browser/guest-lifecycle/popups/presentation/native-browser-popup-windows'
 import type { UpdateCheckOptions } from '../../../shared/updater/update-status-types'
 import type { AppMenuQuitHandlers } from '../../menu/app-menu-quit-item'
@@ -285,7 +284,6 @@ export function createSystemTrayDeferred(
     }
     const options = getSystemTrayOptions()
     if (options && createSystemTray(options)) {
-      void registerTrayWithSniWatcher()
       onCreated?.()
     }
   }
